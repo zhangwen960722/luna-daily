@@ -599,10 +599,10 @@
                     <el-tab-pane label="账期" name="billingInfo">
                         <div style="margin-bottom: 12px;display:flex;align-items:center;gap:12px;">
                             <span style="color: var(--el-text-color-regular); font-size: 13px;">
-                                <el-icon><info-filled></info-filled></el-icon> 账期在签约完成后由系统自动新增，可在此补填完善
+                                <el-icon><info-filled></info-filled></el-icon> 每个所属主体维护一条账期，续签沿用已有配置
                             </span>
                         </div>
-                        <el-table :data="formData.contracts" size="small" border v-if="formData.contracts && formData.contracts.length>0">
+                        <el-table :data="billingRows" size="small" border v-if="billingRows.length>0">
                             <el-table-column prop="contractCompany" label="所属分公司" width="110"></el-table-column>
                             <el-table-column label="账单周期" width="110">
                                 <template #default="scope">
@@ -1159,6 +1159,11 @@
                         formData.accountContactId = 1;
                         formData.materials = [];
                         formData.contracts = row._contracts ? JSON.parse(JSON.stringify(row._contracts)) : [];
+                        let saved={};try{saved=readSupplierTerms()}catch(e){ElMessage.error('读取供应商账期失败')}
+                        const subjects=new Map();
+                        for(const c of formData.contracts)if(!subjects.has(c.contractCompany))subjects.set(c.contractCompany,c);
+                        for(const key of Object.keys(saved))if(key.startsWith(row.supplierName+'|'))subjects.set(key.slice(row.supplierName.length+1),subjects.get(key.slice(row.supplierName.length+1))||{});
+                        billingRows.value=[...subjects].map(([subject,c])=>{const t=saved[row.supplierName+'|'+subject];return subjectBillingRow(subject,t?t.term:c.paymentTerm,t?t.daysOrDate:c.daysOrDate)});
 
                         formDetailOptions.value = formData.supplierCategory.flatMap(c => categoryMap[c] || []);
                     }
@@ -1367,6 +1372,9 @@
                     endDate: [{ required: true, message: '必选', trigger: 'change' }]
                 });
 
+                const billingRows = ref([]);
+                const readSupplierTerms = () => JSON.parse(localStorage.getItem('luna-supplier-contract-terms')||'{}');
+                const subjectBillingRow = (subject, term, days) => ({contractCompany:subject,paymentTerm:term||'',billingCycle:term==='月结'?'固定':term?'不固定':'',settlementType:term==='月结'?'按月':term?'按天':'',settlementMonth:term==='月结'?0:null,daysOrDate:days});
                 const openSignDialog = (row) => {
                     currentSignRow.value = row;
                     signForm.companyTitle = '';
@@ -1385,20 +1393,28 @@
                     signForm.contractFile = null;
                 };
 
+                const supplierContractConflict = (contracts, subject, start, end) => contracts.some(c => {
+                    if (c.contractCompany !== subject || c.signStatus !== '已签署') return false;
+                    const effectiveEnd = c.contractEndDate;
+                    return (!c.terminationDate || start < c.terminationDate) && (!effectiveEnd || start <= effectiveEnd) && (!c.contractStartDate || c.contractStartDate <= end);
+                });
                 const confirmSign = () => {
                     if (!signFormRef.value) return;
                     signFormRef.value.validate((valid) => {
                         if (valid) {
                             const row = currentSignRow.value;
+                            if (signForm.startDate > signForm.endDate) return ElMessage.warning('合同结束日期不能早于开始日期');
+                            if (supplierContractConflict(row._contracts || [], signForm.companyTitle, signForm.startDate, signForm.endDate)) return ElMessage.warning('该供应商在此签约主体下已有有效期重叠的合同');
                             if (!row._contracts) row._contracts = [];
                             const contractFile = signForm.contractFile ? [{ name: signForm.contractFile.name }] : [];
                             // 账期级联推导：月结 → 固定/按月/结算月 0/号 15，半月结/周结 → 不固定/按天/结算月空（半月结天数 15、周结天数 7）
                             const term = signForm.paymentTerm;
-                            const monthly = term === '月结';
-                            const billingCycle = monthly ? '固定' : '不固定';
-                            const settlementType = monthly ? '按月' : '按天';
-                            const settlementMonth = monthly ? 0 : null;
+
+
+
+
                             const daysOrDate = term === '周结' ? 7 : 15;
+                            try{const terms=readSupplierTerms(),key=row.supplierName+'|'+signForm.companyTitle,legacy=row._contracts.find(c=>c.contractCompany===signForm.companyTitle&&c.paymentTerm);if(!Object.hasOwn(terms,key)){const t=legacy?.paymentTerm||term;terms[key]={term:t,code:{'月结':101,'半月结':104,'周结':201}[t],daysOrDate:legacy?legacy.daysOrDate:daysOrDate,monthly:t==='月结'};localStorage.setItem('luna-supplier-contract-terms',JSON.stringify(terms));}}catch(e){ElMessage.error('保存主体账期失败');return;}
                             row._contracts.push({
                                 contractCompany: signForm.companyTitle,
                                 signStatus: '已签署',
@@ -1406,14 +1422,9 @@
                                 contractStartDate: signForm.startDate,
                                 contractEndDate: signForm.endDate,
                                 terminationDate: '',
-                                paymentTerm: term,
-                                billingCycle: billingCycle,
-                                settlementType: settlementType,
-                                settlementMonth: settlementMonth,
-                                daysOrDate: daysOrDate,
                                 contractFiles: contractFile
                             });
-                            ElMessage.success('合同签约成功！账期已自动新增一条');
+                            ElMessage.success('合同签约成功，主体账期已就绪');
                             signDialogVisible.value = false;
                         }
                     });
@@ -1442,9 +1453,10 @@
                 const saveBillingInfo = () => {
                     try {
                         const terms=JSON.parse(localStorage.getItem('luna-supplier-contract-terms')||'{}');
-                        (formData.contracts||[]).forEach(c=>{terms[formData.supplierName+'|'+c.contractCompany]={term:c.paymentTerm,code:{'月结':101,'半月结':104,'周结':201}[c.paymentTerm]||null,daysOrDate:c.daysOrDate,monthly:c.paymentTerm==='月结'};});
+                        const codes={'月结':101,'半月结':104,'周结':201};
+                        if(billingRows.value.some(c=>!codes[c.paymentTerm]||!Number.isInteger(c.daysOrDate)||c.daysOrDate<1||c.daysOrDate>31))return ElMessage.warning('请补全账期及天数/号（1–31）');
+                        billingRows.value.forEach(c=>{terms[formData.supplierName+'|'+c.contractCompany]={term:c.paymentTerm,code:codes[c.paymentTerm],daysOrDate:c.daysOrDate,monthly:c.paymentTerm==='月结'};});
                         localStorage.setItem('luna-supplier-contract-terms',JSON.stringify(terms));
-                        const row=allData.value.find(r=>r.supplierName===formData.supplierName);if(row)row._contracts=JSON.parse(JSON.stringify(formData.contracts));
                         ElMessage.success('账期信息保存成功，请返回应付出账预览点击重新预览');
                     } catch(e) {ElMessage.error('保存供应商合同账期失败，请检查浏览器存储权限');}
                 };
@@ -1510,7 +1522,7 @@
                         let saved={};try{saved=JSON.parse(localStorage.getItem('luna-supplier-contract-terms')||'{}')}catch(e){ElMessage.error('读取供应商合同账期失败')}
                         const [term,days]=seeds[supplier+'|'+entity],t=saved[supplier+'|'+entity];
                         const paymentTerm=t?t.term:term;
-                        row._contracts=[{contractCompany:entity,signStatus:'已签署',isPrimary:true,billingCycle:paymentTerm==='月结'?'固定':'不固定',paymentTerm,settlementType:paymentTerm==='月结'?'按月':'按天',settlementMonth:paymentTerm==='月结'?0:null,daysOrDate:t?t.daysOrDate:days}];
+                        if(!row._contracts?.some(c=>c.contractCompany===entity))row._contracts=[...(row._contracts||[]),{contractCompany:entity,signStatus:'已签署',isPrimary:!row._contracts?.length,billingCycle:paymentTerm==='月结'?'固定':'不固定',paymentTerm,settlementType:paymentTerm==='月结'?'按月':'按天',settlementMonth:paymentTerm==='月结'?0:null,daysOrDate:t?t.daysOrDate:days}];
                         openDialog('edit',row);drawerActiveTab.value='billingInfo';
                     }else ElMessage.warning('未找到对应供应商合同，请从供应商列表核对');
                 }
@@ -1521,7 +1533,7 @@
                     handleTabClick, handleSearch, resetSearch,
                     dialogVisible, dialogTitle, isReadonly, formRef, formData, formRules, formDetailOptions, handleFormCategoryChange, drawerActiveTab,
                     openDialog, addContact, removeContact, addMaterial, removeMaterial, confirmSave, toggleStatus,
-                    paymentTermOptions, paymentTermOptionsFor, onBillingCycleChange, onPaymentTermChange, saveBillingInfo,
+                    billingRows, paymentTermOptions, paymentTermOptionsFor, onBillingCycleChange, onPaymentTermChange, saveBillingInfo,
                     selectedRows, handleSelectionChange, transferDialogVisible, transferDrawerTab, transferFormRef, transferFormData, transferFormRules, handleTransferToCustomer, confirmTransfer, handleTransferCustomerTypeChange,
                     addTransferCustomMaterial, removeTransferMaterialFile, handleTransferIdCardChange,
                     signDialogVisible, signForm, signRules, signFormRef, companyTitleOptions, openSignDialog, confirmSign, handleSignFileChange, handleSignFileRemove, setSupplierPrimaryContract, getSupplierEffectiveContract, getSupplierEffectiveContractId
