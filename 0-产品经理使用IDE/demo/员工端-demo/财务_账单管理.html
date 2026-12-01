@@ -696,7 +696,7 @@
         <el-dialog v-model="sendBillVisible" title="发送账单" width="560px" destroy-on-close>
             <div v-if="sendBillRow">
                 <div style="margin-bottom: 12px; color: #606266; line-height: 1.7;">
-                    确认将以下账单发送给客户？发送后客户即可在货主端看到并需要确认（发送满 7 个自然日未确认，系统自动确认）。<b style="color: #F56C6C;">发送不可撤回</b>，发错了只能作废重开。
+                    确认将以下账单发送给客户？发送后客户即可在货主端看到，并由系统同步置为已确认。<b style="color: #F56C6C;">发送不可撤回</b>，发错了只能作废重开。
                 </div>
                 <el-descriptions :column="1" border size="small">
                     <el-descriptions-item label="账单编号">{{ sendBillRow.billNo }}</el-descriptions-item>
@@ -810,12 +810,37 @@
     </div>
 
     <script>
+const BillSendPolicy = (() => {
+ const storageKey='luna-bill-send-v2';
+ const stamp=()=>new Date().toLocaleString('sv-SE',{timeZone:'Asia/Shanghai',hour12:false});
+ const today=()=>stamp().slice(0,10);
+ const read=()=>{try{return JSON.parse(localStorage.getItem(storageKey)||'{}');}catch{return {};}};
+ const send=(row)=>{
+  if(!row || row.voidStatus==='已作废')return {ok:false,reason:'账单已作废，不能发送'};
+  if(row.sendStatus==='已发送')return {ok:true,skipped:true};
+  const at=stamp(), snapshot={sendStatus:'已发送',confirmStatus:'已确认',sentAt:at,confirmedAt:at,confirmType:'发送时系统确认',sentBy:'财务-李伟'};
+  const saved=read();
+  if(saved[row.billNo]?.confirmType==='发送时系统确认'){
+   if(saved[row.billNo].voidStatus==='已作废')return {ok:false,reason:'账单已作废，不能发送'};
+   for(const k of ['sendStatus','confirmStatus','sentAt','confirmedAt','confirmType','sentBy'])row[k]=saved[row.billNo][k];
+   return {ok:true,skipped:true};
+  }
+  saved[row.billNo]={...row,...snapshot};
+  try{localStorage.setItem(storageKey,JSON.stringify(saved));}catch{return {ok:false,reason:'发送结果保存失败，请重试'};}
+  Object.assign(row,snapshot);
+  return {ok:true,skipped:false};
+ };
+ const hydrate=rows=>{const saved=read();rows.forEach(row=>{const item=saved[row.billNo];if(item && row.sendStatus!=='已发送' && row.voidStatus!=='已作废'){for(const k of ['sendStatus','confirmStatus','sentAt','confirmedAt','confirmType','sentBy'])row[k]=item[k];}});};
+ const publish=row=>{const saved=read();if(!saved[row.billNo])return;try{saved[row.billNo]={...saved[row.billNo],...row};localStorage.setItem(storageKey,JSON.stringify(saved));}catch{};};
+ return {send,hydrate,read,today,stamp,publish};
+})();
+
         const { createApp, ref, reactive, computed, onMounted, nextTick } = Vue;
         const { ElMessage, ElMessageBox } = ElementPlus;
 
         const app = createApp({
             setup() {
-                // ===== 演示基准日：账单日默认取「生成当月自然月末」 = 2026-09-30 =====
+                // 演示存量数据基准；新手工出账独立取业务时区当天。
                 const DEMO_TODAY = '2026-09-15';
 
                 const currencyMap = {
@@ -847,7 +872,7 @@
                 const pad = (n) => String(n).padStart(2, '0');
                 const fmtDate = (dt) => dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate());
                 // 演示用「当前时刻」：以 DEMO_TODAY 当晚为准，保证与页内其它演示时间同一时间轴
-                const nowStamp = () => DEMO_TODAY + ' 16:40';
+                const nowStamp = () => BillSendPolicy.stamp();
                 const addDays = (d, n) => { const dt = new Date(d + 'T00:00:00'); dt.setDate(dt.getDate() + n); return fmtDate(dt); };
                 const diffDays = (from, to) => Math.round((new Date(to + 'T00:00:00') - new Date(from + 'T00:00:00')) / 86400000) + 1;
                 const monthEnd = (d) => {
@@ -904,16 +929,11 @@
                 //  ① 按月类（月结 101 / 双月结 102 / 三月结 103）——「天数/号」当「号」用：
                 //     账单月 = 账单日所在月 + 结算月（月结 +0 / 双月结 +1 / 三月结 +2）；
                 //     到期日 = 账单月 的 第「天数/号」号（该月天数不足该号 → 取该月月末，如 2 月取不到 30 号 → 取 02-28）；
-                //     算出的号不晚于账单日（≤ 账单日，含恰好等于当天）→ 顺延到下一个月的同一号；
-                //     口径：到期日必须晚于账单日
-                //  ② 按天类（周结 201）——「天数/号」当「天数」用：到期日 = 账单日 + N − 1 天（含账单日当天）
-                //  ③ 事件型（到港前结 202 / 签收月结 203 / 到海外仓结 204 / 签收结 205）：到期日由业务事件发生时间决定，
-                //     无法由账单日推导 → 返回空串；这类账期在「生成账单」入口被阻断（与账期不完整同一路径）
+                //  ② 按天类（201–205）：到期日 = 账单日 + N 天
                 // 「天数/号」= 客商中心合同账期上维护的「数字」（1–31）：按月类当「号」、按天类当「天数」；**没有「月末 / 月初」这种值**
                 // 算法与「天数/号」字段均不落到页面文案上，只保留在本注释里
+                const DAY_TERM_TYPES = [201, 202, 203, 204, 205];
                 const MONTHS_OF_TERM_TYPE = { 101: 0, 102: 1, 103: 2 };
-                const EVENT_TERM_TYPES = [202, 203, 204, 205];
-                const isEventTermType = (code) => EVENT_TERM_TYPES.indexOf(Number(code)) !== -1;
                 // 批次日期必须是实际存在的 YYYY-MM-DD 日期，不允许用旧值或默认值兜底。
                 const isValidBillingDate=value=>{
                     if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
@@ -923,19 +943,15 @@
                 const dueDateByTerm = (billingDate, code, daysOrDate) => {
                     if(!isValidBillingDate(billingDate))return '';
                     const term = Number(code);
-                    if (!term || isEventTermType(term)) return '';
+                    if (!MONTHS_OF_TERM_TYPE.hasOwnProperty(term) && !DAY_TERM_TYPES.includes(term)) return '';
                     if (daysOrDate === null || daysOrDate === undefined || daysOrDate === '') return '';
                     const n = Number(daysOrDate);
                     // 「天数/号」只填数字 1–31；0 / 空 = 未填 → 推不出到期日（该组不允许出账）
                     if (!isFinite(n) || n < 1) return '';
                     const base = billingDate;
                     // ② 按天类
-                    if (term === 201) return addDays(base, n - 1);
-                    // ① 按月类：先落到账单月的「号」；算出的号不晚于账单日 → 顺延一个月、取同一个「号」
-                    const anchorDay = n;
-                    const anchor = dayOfMonth(addMonthsKeepDay(base, MONTHS_OF_TERM_TYPE[term] || 0), anchorDay);
-                    if (anchor > base) return anchor;
-                    return dayOfMonth(addMonthsKeepDay(base, (MONTHS_OF_TERM_TYPE[term] || 0) + 1), anchorDay);
+                    if (DAY_TERM_TYPES.includes(term)) return addDays(base, n);
+                    return dayOfMonth(addMonthsKeepDay(base, MONTHS_OF_TERM_TYPE[term]), n);
                 };
                 const contractTerms = reactive({
                     '深圳市华美科技有限公司|广州飞点': { code: 101, daysOrDate: 15 },
@@ -950,8 +966,7 @@
                     '深圳市华美科技有限公司|香港富力顿': null
                 });
 
-                // 账期天数：由签约账期推导 = 到期日 − 账单日 + 1（按当月自然月末账单日算）
-                const REF_BILLING_DATE = monthEnd(DEMO_TODAY);
+                const REF_BILLING_DATE = BillSendPolicy.today();
                 const contractTermOf = (customerName, entityName) => contractTerms[customerName + '|' + entityName] || null;
                 const termDaysByContract = (customerName, entityName, billingDate) => {
                     const t = contractTermOf(customerName, entityName);
@@ -1005,37 +1020,22 @@
                 const nextFlowKey = () => { flowSeq += 1; return 'DP' + String(flowSeq).padStart(2, '0'); };
 
                 const bills = reactive([
-                    // 待发送：系统自动出账（R65）—— 固定客户每月 8 号跑批，账单日 2026-09-08、月结+月末（数据 0=月末）→ 到期日 2026-09-30
-                    { billType: '应收', billNo: 'AR-SZ-202609-00001', generatedAt: '2026-09-15 09:30', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-09-01', dueDate: '2026-09-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '系统自动', sendStatus: '未发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 2940.00, receivedAmount: 0.00, unreceivedAmount: 2940.00 },
-                    // 待发送：财务手工出账（R11）—— 005 票 9 月才审计通过的 CNY 流水（含 1 条负数赔付优惠）；月结+15、账单日 09-30 → 09-15 已过 → 顺延到 2026-10-15
-                    { billType: '应收', billNo: 'AR-GZ-202609-00001', generatedAt: '2026-09-15 10:10', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-09-30', dueDate: '2026-10-15', paymentTermsDays: 16, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '未发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1215.00, receivedAmount: 0.00, unreceivedAmount: 1215.00 },
-                    // 待发送：005 票的 USD 报关费单独成账（不跨币种折合）
-                    { billType: '应收', billNo: 'AR-GZ-202609-00002', generatedAt: '2026-09-15 10:12', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'USD', billingDate: '2026-09-30', dueDate: '2026-10-15', paymentTermsDays: 16, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '未发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 100.00, receivedAmount: 0.00, unreceivedAmount: 100.00 },
-                    // 已发送 · 已确认：含 014 票 5 条 + 1 条 005 票 8 月出账的库内贴标费；月结+15、账单日 08-01 → 2026-08-15
-                    { billType: '应收', billNo: 'AR-GZ-202608-00001', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '系统自动', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1330.50, receivedAmount: 0.00, unreceivedAmount: 1330.50, sentAt: '2026-08-01 10:05', confirmedAt: '2026-08-02 09:30', confirmType: '客户确认' },
-                    // 已发送 · 部分核销（核销状态不为「未核销」→ 不显示「作废」；核销状态本页一律不展示）；迅达 月结+5、账单日 07-01 → 2026-07-05
-                    { billType: '应收', billNo: 'AR-GZ-202607-00001', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-07-01', dueDate: '2026-07-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '部分核销', voidStatus: '正常', billAmount: 3500.00, receivedAmount: 2219.50, unreceivedAmount: 1280.50, sentAt: '2026-07-01 10:00', confirmedAt: '2026-07-03 10:00', confirmType: '客户确认' },
-                    // 钱包不足演示：迅达 第 2 张可核销账单（钱包仅 800.00）—— 按到期日先核 07-05 那张（部分核销 800.00、钱包归零），本张本次不核销
-                    { billType: '应收', billNo: 'AR-GZ-202608-00003', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 980.00, receivedAmount: 0.00, unreceivedAmount: 980.00, sentAt: '2026-08-01 10:20', confirmedAt: '2026-08-02 10:00', confirmType: '客户确认' },
-                    // 已发送 · 已核销（核销状态不为「未核销」→ 不显示「作废」，须先反核销）；月结+5、账单日 06-01 → 2026-06-05
-                    { billType: '应收', billNo: 'AR-GZ-202606-00001', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-06-01', dueDate: '2026-06-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '已核销', voidStatus: '正常', billAmount: 2800.00, receivedAmount: 2800.00, unreceivedAmount: 0.00, sentAt: '2026-06-01 10:00', confirmedAt: '2026-06-02 09:00', confirmType: '客户确认' },
-                    { billType: '应收', billNo: 'AR-GZ-202606-00002', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-06-01', dueDate: '2026-06-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 300.00, receivedAmount: 0.00, unreceivedAmount: 300.00, sentAt: '2026-06-01 10:00', confirmedAt: '2026-06-02 09:00', confirmType: '客户确认' },
-                    // 已发送 · 未确认（货主端「待确认」Tab 的演示账单）：华美 × 深圳飞点，月结+月末（合同天数/号 = 0）、账单日 08-01 → 到期日 2026-08-31
-                    { billType: '应收', billNo: 'AR-SZ-202608-00001', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '系统自动', sendStatus: '已发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1000.00, receivedAmount: 0.00, unreceivedAmount: 1000.00, sentAt: '2026-09-10 10:00' },
-                    // 多主体演示：华美 在「深圳飞点 · CNY」也有一张可核销账单（钱包 3,200.00 够全额核销）
-                    { billType: '应收', billNo: 'AR-SZ-202608-00002', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 880.00, receivedAmount: 0.00, unreceivedAmount: 880.00, sentAt: '2026-08-01 10:10', confirmedAt: '2026-08-02 09:30', confirmType: '客户确认' },
-                    // 已发送 · 未确认（货主端「待确认」）:华美 × 广州飞点 × USD，混币种拆单不折合；月结+15、账单日 08-01 → 到期日 2026-08-15
-                    { billType: '应收', billNo: 'AR-GZ-202608-00002', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'USD', billingDate: '2026-08-01', dueDate: '2026-08-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 380.00, receivedAmount: 0.00, unreceivedAmount: 380.00, sentAt: '2026-09-10 10:10' },
-                    // 已发送 · 已确认 · **已核销（全额核销的演示案例）**：华美 × 深圳飞点，月结+月末、账单日 07-01 → 到期日 2026-07-31；已核销 2,160.00 / 未核销 0.00
-                    { billType: '应收', billNo: 'AR-SZ-202607-00001', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-07-01', dueDate: '2026-07-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '系统自动', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '已核销', voidStatus: '正常', billAmount: 2160.00, receivedAmount: 2160.00, unreceivedAmount: 0.00, sentAt: '2026-07-01 10:00', confirmedAt: '2026-07-02 09:30', confirmType: '客户确认' },
-                    // 已发送 · 已确认：华美 × 广州飞点，月结+15、账单日 07-01 → 到期日 2026-07-15
-                    { billType: '应收', billNo: 'AR-GZ-202607-00002', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-07-01', dueDate: '2026-07-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '已核销', voidStatus: '正常', billAmount: 1450.00, receivedAmount: 700.00, writtenOffAmount: 750.00, unreceivedAmount: 0.00, sentAt: '2026-07-01 10:05', confirmedAt: '2026-07-08 00:30', confirmType: '系统自动确认' },
-                    // 多币种演示：华美 在「广州飞点 · USD」也有一张可核销账单（钱包 1,200.00 够全额核销）
-                    { billType: '应收', billNo: 'AR-GZ-202607-00003', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'USD', billingDate: '2026-07-01', dueDate: '2026-07-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 620.00, receivedAmount: 0.00, unreceivedAmount: 620.00, sentAt: '2026-07-01 10:10', confirmedAt: '2026-07-02 14:00', confirmType: '客户确认' },
-                    // 已作废：其下 2 条流水已释放回待出账流水（R63）；新锐有合同账期（月结 + 10）→ 账期列显示「月结+10」（账单日 08-31 → 08-10 已过 → 顺延 2026-09-10）
-                    { billType: '应收', billNo: 'AR-GD-202608-00002', customerName: '东莞新锐电子有限公司', customerNick: 'ywscm', customerNo: 'KH1003', entityName: '广东飞点', currency: 'USD', billingDate: '2026-08-31', dueDate: '2026-09-10', paymentTermsDays: 11, paymentTermsType: 101, daysOrDate: 10, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '已作废', billAmount: 820.00, receivedAmount: 0.00, unreceivedAmount: 820.00, sentAt: '2026-08-31 10:00', voidedBy: '财务-王五', voidedAt: '2026-09-10 15:10', voidReason: '客户异议：报关费重复计价，作废后重新出账' },
-                    // 已发送 · 已确认 · 未核销：**客户已停用但仍有欠款**的演示单 —— 客户被禁用不阻断核销（批量核销的客户下拉从「有可核销账单」的账单反推，不查客户主数据、不看启用状态）
-                    { billType: '应收', billNo: 'AR-GD-202608-00001', customerName: '东莞市宏泰五金制品有限公司', customerNick: 'hongtai', customerNo: 'KH1004', entityName: '广东飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-20', paymentTermsDays: 20, paymentTermsType: 101, daysOrDate: 20, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1860.00, receivedAmount: 0.00, unreceivedAmount: 1860.00, sentAt: '2026-08-01 10:30', confirmedAt: '2026-08-03 09:00', confirmType: '客户确认' },
+                    { billType: '应收', billNo: 'AR-SZ-202609-00001', generatedAt: '2026-09-08 09:30', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-09-08', dueDate: '2026-09-30', paymentTermsDays: 23, paymentTermsType: 101, daysOrDate: 30, generateSource: '系统自动', sendStatus: '未发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 2940.00, receivedAmount: 0.00, unreceivedAmount: 2940.00 },
+                    { billType: '应收', billNo: 'AR-GZ-202609-00001', generatedAt: '2026-09-15 10:10', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-09-15', dueDate: '2026-10-15', paymentTermsDays: 31, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '未发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1215.00, receivedAmount: 0.00, unreceivedAmount: 1215.00 },
+                    { billType: '应收', billNo: 'AR-GZ-202609-00002', generatedAt: '2026-09-15 10:12', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'USD', billingDate: '2026-09-15', dueDate: '2026-10-15', paymentTermsDays: 31, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '未发送', confirmStatus: '未确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 100.00, receivedAmount: 0.00, unreceivedAmount: 100.00 },
+                    { billType: '应收', billNo: 'AR-GZ-202608-00001', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '系统自动', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1330.50, receivedAmount: 0.00, unreceivedAmount: 1330.50, sentAt: '2026-08-01 10:05', sentBy: '财务-李伟', confirmedAt: '2026-08-01 10:05', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202607-00001', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-07-01', dueDate: '2026-07-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '部分核销', voidStatus: '正常', billAmount: 3500.00, receivedAmount: 2219.50, unreceivedAmount: 1280.50, sentAt: '2026-07-01 10:00', sentBy: '财务-李伟', confirmedAt: '2026-07-01 10:00', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202608-00003', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 980.00, receivedAmount: 0.00, unreceivedAmount: 980.00, sentAt: '2026-08-01 10:20', sentBy: '财务-李伟', confirmedAt: '2026-08-01 10:20', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202606-00001', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-06-01', dueDate: '2026-06-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '已核销', voidStatus: '正常', billAmount: 2800.00, receivedAmount: 2800.00, unreceivedAmount: 0.00, sentAt: '2026-06-01 10:00', sentBy: '财务-李伟', confirmedAt: '2026-06-01 10:00', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202606-00002', customerName: '广州迅达贸易有限公司', customerNick: 'gzeda', customerNo: 'KH1002', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-06-01', dueDate: '2026-06-05', paymentTermsDays: 5, paymentTermsType: 101, daysOrDate: 5, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 300.00, receivedAmount: 0.00, unreceivedAmount: 300.00, sentAt: '2026-06-01 10:00', sentBy: '财务-李伟', confirmedAt: '2026-06-01 10:00', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-SZ-202608-00001', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '系统自动', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1000.00, receivedAmount: 0.00, unreceivedAmount: 1000.00, sentAt: '2026-09-10 10:00', sentBy: '财务-李伟', confirmType: '发送时系统确认', confirmedAt: '2026-09-10 10:00' },
+                    { billType: '应收', billNo: 'AR-SZ-202608-00002', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 880.00, receivedAmount: 0.00, unreceivedAmount: 880.00, sentAt: '2026-08-01 10:10', sentBy: '财务-李伟', confirmedAt: '2026-08-01 10:10', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202608-00002', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'USD', billingDate: '2026-08-01', dueDate: '2026-08-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 380.00, receivedAmount: 0.00, unreceivedAmount: 380.00, sentAt: '2026-09-10 10:10', sentBy: '财务-李伟', confirmType: '发送时系统确认', confirmedAt: '2026-09-10 10:10' },
+                    { billType: '应收', billNo: 'AR-SZ-202607-00001', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '深圳飞点', currency: 'CNY', billingDate: '2026-07-01', dueDate: '2026-07-30', paymentTermsDays: 30, paymentTermsType: 101, daysOrDate: 30, generateSource: '系统自动', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '已核销', voidStatus: '正常', billAmount: 2160.00, receivedAmount: 2160.00, unreceivedAmount: 0.00, sentAt: '2026-07-01 10:00', sentBy: '财务-李伟', confirmedAt: '2026-07-01 10:00', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202607-00002', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'CNY', billingDate: '2026-07-01', dueDate: '2026-07-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '已核销', voidStatus: '正常', billAmount: 1450.00, receivedAmount: 700.00, writtenOffAmount: 750.00, unreceivedAmount: 0.00, sentAt: '2026-07-01 10:05', sentBy: '财务-李伟', confirmedAt: '2026-07-01 10:05', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GZ-202607-00003', customerName: '深圳市华美科技有限公司', customerNick: 'szcross', customerNo: 'KH1001', entityName: '广州飞点', currency: 'USD', billingDate: '2026-07-01', dueDate: '2026-07-15', paymentTermsDays: 15, paymentTermsType: 101, daysOrDate: 15, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 620.00, receivedAmount: 0.00, unreceivedAmount: 620.00, sentAt: '2026-07-01 10:10', sentBy: '财务-李伟', confirmedAt: '2026-07-01 10:10', confirmType: '发送时系统确认' },
+                    { billType: '应收', billNo: 'AR-GD-202608-00002', customerName: '东莞新锐电子有限公司', customerNick: 'ywscm', customerNo: 'KH1003', entityName: '广东飞点', currency: 'USD', billingDate: '2026-08-31', dueDate: '2026-09-10', paymentTermsDays: 11, paymentTermsType: 101, daysOrDate: 10, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '已作废', billAmount: 820.00, receivedAmount: 0.00, unreceivedAmount: 820.00, sentAt: '2026-08-31 10:00', sentBy: '财务-李伟', confirmType: '发送时系统确认', confirmedAt: '2026-08-31 10:00', voidedBy: '财务-王五', voidedAt: '2026-09-10 15:10', voidReason: '客户异议：报关费重复计价，作废后重新出账' },
+                    { billType: '应收', billNo: 'AR-GD-202608-00001', customerName: '东莞市宏泰五金制品有限公司', customerNick: 'hongtai', customerNo: 'KH1004', entityName: '广东飞点', currency: 'CNY', billingDate: '2026-08-01', dueDate: '2026-08-20', paymentTermsDays: 20, paymentTermsType: 101, daysOrDate: 20, generateSource: '财务手工', sendStatus: '已发送', confirmStatus: '已确认', writeoffStatus: '未核销', voidStatus: '正常', billAmount: 1860.00, receivedAmount: 0.00, unreceivedAmount: 1860.00, sentAt: '2026-08-01 10:30', sentBy: '财务-李伟', confirmedAt: '2026-08-01 10:30', confirmType: '发送时系统确认' },
                 ]);
 
                 // ===== 账单明细 = 该账单聚合的应收流水（一条费用项一行、优惠并进最终单价、金额带符号） =====
@@ -1243,6 +1243,7 @@
                 // 本页只管应收账单（`bill_type = 应收(10)`）—— 净额 < 0 生成的是「贷记单」，落到「贷记单」菜单，因此这里按单据类型过滤掉
                 const isReceivable = (b) => b.billType !== '贷记';
                 const pendingBills = computed(() => bills.filter(b => isReceivable(b) && b.sendStatus === '未发送' && b.voidStatus === '正常'));
+                BillSendPolicy.hydrate(bills);
                 const sentBills = computed(() => bills.filter(b => isReceivable(b) && b.sendStatus === '已发送' && b.voidStatus === '正常'));
                 const voidedBills = computed(() => bills.filter(b => isReceivable(b) && b.voidStatus === '已作废'));
                 // 账单三个 Tab 共用同一套过滤逻辑（账单编号 / 客户昵称 / 客户编号 / 我司主体）
@@ -1352,27 +1353,14 @@
                 }));
                 const billWriteoffs = (bill) => (bill ? recordRows.value.filter(r => r.billNo === bill.billNo) : []);
                 const writeoffBtnTip = (row) => (row.confirmStatus !== '已确认'
-                    ? '客户未确认，暂不能核销；账单发送满 7 个自然日自动确认后可核销'
+                    ? '请先成功发送账单，系统会在发送时确认'
                     : (walletBalance(row) <= 0
                         ? '该客户这本钱包余额为 0，无法扣款核销；可勾选「尾款冲账」整单认亏'
                         : '从客户钱包扣款冲抵本账单（单笔上限 = min(未结清金额, 钱包余额)）'));
 
-
-                // 自动确认（R67）：账单发送日（含）起满 7 个自然日仍未确认 → 第 8 天 00:30 由系统自动确认（确认方式 = 系统自动确认），与客户手动确认等效
-                const AUTO_CONFIRM_DAYS = 7;
-                const autoConfirmAt = (bill) => {
-                    if (!bill || !bill.sentAt) return '—';
-                    const d = new Date(bill.sentAt.slice(0, 10).replace(/-/g, '/'));
-                    d.setDate(d.getDate() + AUTO_CONFIRM_DAYS);
-                    const p = (n) => String(n).padStart(2, '0');
-                    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} 00:30`;
-                };
-                // 确认信息：客户确认 / 系统自动确认 / 待确认（附自动确认时间）
                 const confirmInfoText = (bill) => {
                     if (!bill) return '—';
-                    if (bill.confirmStatus === '已确认') return `已确认 · ${bill.confirmType || '客户确认'} · ${bill.confirmedAt || '—'}`;
-                    if (bill.sendStatus !== '已发送') return '未发送';
-                    return `待确认 · 将于 ${autoConfirmAt(bill)} 自动确认`;
+                    return bill.confirmStatus === '已确认' ? '已确认 · ' + (bill.confirmType || '—') + ' · ' + (bill.confirmedAt || '—') : (bill.sendStatus === '已发送' ? '未确认' : '未发送');
                 };
 
                 // 状态 tag：发送状态（未发送=info / 已发送=primary）、确认状态（未确认=warning / 已确认=success）；作废固定 danger
@@ -1399,11 +1387,11 @@
                 const filterGenCustomer = (kw) => { genCustomerKeyword.value = kw || ''; };
 
 
-                // 可成账 = 已入池（已审计 · 未成账）+ 账期可由合同推导（账期缺失 / 事件型账期 → 不可成账，不进条件候选）
-                // 账期是否可用于出账：必须有合同账期 + 非事件型 + 「天数/号」是 1–31 的数字（0 / 空 = 未填）
+                // 可成账 = 已入池（已审计 · 未成账）+ 账期可由合同推导（账期缺失 → 不可成账，不进条件候选）
+                // 账期是否可用于出账：必须有合同账期 + 「天数/号」是 1–31 的数字（0 / 空 = 未填）
                 const termUsable = (customerName, entityName) => {
                     const t = contractTermOf(customerName, entityName);
-                    return !!t && !isEventTermType(t.code) && Number(t.daysOrDate) >= 1;
+                    return !!t && (Object.hasOwn(MONTHS_OF_TERM_TYPE, Number(t.code)) || DAY_TERM_TYPES.includes(Number(t.code))) && Number(t.daysOrDate) >= 1;
                 };
                 const billableFlow = (f) => termUsable(f.customerName, f.entityName);
                 // 「有可成账流水」的组合（客户 × 我司主体 × 币种）—— 选项只列这些组合，避免"点了才被拦"
@@ -1443,7 +1431,7 @@
 
                 const contractTerm = computed(() => contractTermOf(generateForm.customerName, generateForm.entityName));
                 const contractTermDerivable = computed(() => !!contractTerm.value);
-                // 弹窗「账期」只读值：与账单侧共用同一个取值器（月结+15 / 月结+月末）；事件型账期没有「天数/号」→ 只显示账期名
+                // 弹窗「账期」只读值：与账单侧共用同一个取值器（月结+15 / 月结+月末）
                 const contractTermText = computed(() => (contractTerm.value ? termTextOf(contractTerm.value.code, contractTerm.value.daysOrDate) : ''));
                 // 候选 = 锁定组合下的**全部**可成账流水（不再只列待出账流水里勾选的那批）
                 const generatableFlows = computed(() => {
@@ -1499,7 +1487,7 @@
                 const eligibleTableRef=ref(null), blockedTableRef=ref(null);
                 const groupEligible=g=>['normal','credit'].includes(g.status);
                 const groupType=g=>g.total<0?'贷记单':g.total>0?'应收账单':'不生成';
-                const groupReason=g=>g.status==='dateInvalid'?'请选择本次账单日期':g.status==='dueInvalid'?'无法按客户合同账期与本次账单日期推导到期日，请维护合同账期后重新预览':g.status==='zero'?'净额为零，不生成单据':(isEventTermType(contractTermOf(g.customerName,g.entityName)?.code)?'合同账期为事件型，无法由账单日期推导到期日':'合同账期不完整：签约账期或天数/号缺失，请在客商中心补全');
+                const groupReason=g=>g.status==='dateInvalid'?'请选择本次账单日期':g.status==='dueInvalid'?'无法按客户合同账期与本次账单日期推导到期日，请维护合同账期后重新预览':g.status==='zero'?'净额为零，不生成单据':'合同账期不完整：签约账期或天数/号缺失，请在客商中心补全';
                 const showGroupReason=g=>ElMessageBox.alert(groupReason(g),g.customerName+' / '+g.entityName,{confirmButtonText:'知道了',type:'warning'});
                 const maintainTerm=g=>window.open('客户管理.html?action=edit&tab=billingInfo&customerName='+encodeURIComponent(g.customerName)+'&entityName='+encodeURIComponent(g.entityName),'_blank');
                 const loadTerms=()=>{ try { Object.assign(contractTerms,JSON.parse(localStorage.getItem('luna-contract-terms')||'{}')); } catch(e){ ElMessage.error('读取合同账期失败，请检查浏览器存储权限'); } };
@@ -1612,7 +1600,7 @@
                     if (!draftSelection.value.length) { ElMessage.warning('请先在待出账流水勾选要成账的流水'); return; }
                     const resume=batchActive.value&&returningToSelection.value;
                     const previousKeys=new Set(generateGroups.value.map(g=>g.key));
-                    if(!resume)generateForm.billingDate = REF_BILLING_DATE;
+                    if(!resume)generateForm.billingDate = BillSendPolicy.today();
                     const keys=new Set(draftSelection.value.map(f=>f.key));
                     previewFlows.value=draftPageRows.value.filter(f=>keys.has(f.key)).map(f=>({...f}));
                     loadTerms();
@@ -1679,9 +1667,8 @@
                 const submitSendBill = () => {
                     const row = sendBillRow.value;
                     if (!row) return;
-                    row.sendStatus = '已发送';
-                    // 写发送时间：自动确认（发送日 + 7 天）与账单详情的操作时间线都依赖它
-                    row.sentAt = nowStamp();
+                    const result=BillSendPolicy.send(row);
+                    if(!result.ok){ElMessage.warning(result.reason);return;}
                     sendBillVisible.value = false;
                     sendBillRow.value = null;
                     ElMessage.success('账单已发送给客户');
@@ -1718,7 +1705,8 @@
                     row.voidStatus = '已作废';
                     row.voidedBy = '财务-李伟';
                     row.voidedAt = nowStamp();
-                    row.voidReason = reason;      // ← 用财务填的原因（不再写死）
+                    row.voidReason = reason;
+                    BillSendPolicy.publish(row);      // ← 用财务填的原因（不再写死）
                     voidVisible.value = false;
                     ElMessage.success('账单已作废，流水已释放回待出账流水');
                 };
@@ -1747,7 +1735,7 @@
                 });
 
                 const openWriteoff = (row) => {
-                    if (row.confirmStatus !== '已确认') { ElMessage.warning('客户未确认，暂不能核销；账单发送满 7 个自然日自动确认后可核销'); return; }
+                    if (row.sendStatus !== '已发送' || row.voidStatus !== '正常' || row.confirmStatus !== '已确认') { ElMessage.warning('请先成功发送账单，系统会在发送时确认'); return; }
                     if (Number(row.unreceivedAmount) <= 0) { ElMessage.warning('该账单已结清'); return; }
                     const wb = walletBalance(row);
                     writeoffForm.billRef = row;
@@ -1882,10 +1870,12 @@
                     if (!list.length) { ElMessage.warning('请至少勾选 1 张账单'); return; }
                     const customerCount = sendGroupedCustomers.value.length;
                     const nos = list.map(b => b.billNo).join('、');
-                    ElMessageBox.confirm('确认将 ' + list.length + ' 张账单发送给 ' + customerCount + ' 个客户？账单号：' + nos + '。发送后客户即可在货主端看到并需要逐张确认（发送满 7 个自然日未确认，系统自动确认）。发送不可撤回，发错了只能作废重开。', '批量发送账单', { confirmButtonText: '确认发送', cancelButtonText: '取消', type: 'warning' })
+                    ElMessageBox.confirm('确认将 ' + list.length + ' 张账单发送给 ' + customerCount + ' 个客户？账单号：' + nos + '。发送后客户即可在货主端看到，并由系统同步置为已确认。发送不可撤回，发错了只能作废重开。', '批量发送账单', { confirmButtonText: '确认发送', cancelButtonText: '取消', type: 'warning' })
                         .then(() => {
                             const t = nowStamp();
-                            list.forEach(b => { b.sendStatus = '已发送'; b.sentAt = t; });
+                            const results=list.map(b=>BillSendPolicy.send(b));
+                            const failed=results.filter(r=>!r.ok).length;
+                            if(failed){ElMessage.warning('发送成功 '+(results.length-failed)+' 张，失败 '+failed+' 张；可重试失败账单');sendSelection.value=list.filter((b,i)=>!results[i].ok);return;}
                             batchSendVisible.value = false;
                             sendSelection.value = [];
                             if (sendListTableRef.value) sendListTableRef.value.clearSelection();
@@ -2061,11 +2051,9 @@
                     }
                     if (bill.confirmStatus === '已确认' && bill.confirmedAt) {
                         items.push({
-                            time: bill.confirmedAt, action: '客户确认', detail: '确认方式：' + (bill.confirmType || '客户确认'),
-                            operator: bill.confirmType === '系统自动确认' ? '系统自动确认' : bill.customerName, type: 'success'
+                            time: bill.confirmedAt, action: bill.confirmType === '发送时系统确认' ? '系统确认' : '确认账单', detail: '确认方式：' + (bill.confirmType || '客户确认'),
+                            operator: bill.confirmType !== '客户确认' ? '系统' : bill.customerName, type: 'success'
                         });
-                    } else if (bill.sendStatus === '已发送') {
-                        items.push({ time: autoConfirmAt(bill), action: '待客户确认', detail: '客户尚未确认；发送日 + 7 天未确认将由系统自动确认', operator: '—', type: 'warning' });
                     }
                     billWriteoffs(bill).slice().sort((a, b) => {
                         if (a.time !== b.time) return a.time < b.time ? -1 : 1;
@@ -2155,7 +2143,6 @@
                     b.paymentTermsType = term.code;
                     b.daysOrDate = term.daysOrDate;
                     markBillEdited('修改账单日期');
-                    // 到期日按「账单月第 N 号，不晚于账单日则顺延下一月」推导 —— 有时改账单日而到期日不变（9-15 号早于账单日 → 顺延到 10-15），toast 必须把结果值写出来
                     const dueMsg = oldDue === b.dueDate
                         ? ('账单日期已更新；按「' + termTextOf(term.code, term.daysOrDate) + '」推导，到期日期仍为 ' + b.dueDate)
                         : ('账单日期已更新，到期日期 ' + oldDue + ' → ' + b.dueDate);
@@ -2255,7 +2242,7 @@
                     sendStatusTag, confirmStatusTag, writeoffStatusTag, handleSearch, resetSearch,
                     // 导出账单（「已发送」Tab 工具栏；**必须先勾选**）
                     exportVisible, exportForm, exportSelection, exportRows, onExportSelectionChange, openExport, submitExport,
-                    confirmInfoText, autoConfirmAt, writeoffStatusOptions, recordRows,
+                    confirmInfoText, writeoffStatusOptions, recordRows,
                     writeoffBtnTip, billWriteoffs,
                     draftTermText, draftTermOptions, billTermText, billTermLabel, fbaNosText, contractTermOf, termDaysByContract, contractDaysOrDateOf,
                     // Tab 与查询区

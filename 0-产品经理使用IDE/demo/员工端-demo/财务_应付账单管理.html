@@ -645,15 +645,9 @@
                     if (!isFinite(n) || n < 1) return '';
                     const [y, m, d] = billingDate.split('-').map(Number);
                     if (term.monthly) {
-                        // 月结：账单月的第「天数/号」号；该月无该号取月末；算出的号不晚于账单日 → 顺延下一月同一号
+                        // 月结按账单月取合同日号，短月取月末。
                         const lastDay = new Date(y, m, 0).getDate();
-                        const due = new Date(y, m - 1, Math.min(n, lastDay));
-                        const bill = new Date(y, m - 1, d);
-                        if (due <= bill) {
-                            const nextLast = new Date(y, m, 0).getDate();
-                            return fmtDate(new Date(y, m, Math.min(n, nextLast)));
-                        }
-                        return fmtDate(due);
+                        return fmtDate(new Date(y, m - 1, Math.min(n, lastDay)));
                     }
                     // 半月结 / 周结：账单日 + 天数/号 − 1 天
                     return fmtDate(new Date(y, m - 1, d + n - 1));
